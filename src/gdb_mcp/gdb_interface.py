@@ -612,19 +612,49 @@ class GDBSession:
         command_responses = result.get("command_responses", [])
         parsed = self._parse_responses(command_responses)
 
-        # For CLI commands, format the output more clearly
-        if is_cli_command:
-            # Combine all console output
-            console_output = "".join(parsed.get("console", []))
+        # GDB reports failure through the result record's class, and writes the
+        # reason to the log stream. Both were being discarded, so an invalid
+        # command, an unresolvable symbol and a command that genuinely produced
+        # nothing were indistinguishable - all three came back as
+        # status=success, output="(no output)". A caller acting on that
+        # proceeds on a false premise.
+        failed = parsed.get("result_class") == "error"
+        error_payload = parsed.get("result") or {}
+        error_message = ""
+        if isinstance(error_payload, dict):
+            error_message = error_payload.get("msg", "")
+        if not error_message:
+            error_message = "".join(parsed.get("log", [])).strip()
 
+        if is_cli_command:
+            console_output = "".join(parsed.get("console", []))
+            log_output = "".join(parsed.get("log", [])).strip()
+
+            if failed:
+                return {
+                    "status": "error",
+                    "command": command,
+                    "message": error_message or "GDB reported an error",
+                    "output": console_output.strip(),
+                    "log": log_output,
+                }
             return {
                 "status": "success",
                 "command": command,
                 "output": console_output.strip() if console_output else "(no output)",
+                # Kept even on success: GDB warns here about things like a
+                # missing symbol table while still completing the command.
+                "log": log_output,
             }
-        else:
-            # For MI commands, return structured result
-            return {"status": "success", "command": command, "result": parsed}
+
+        if failed:
+            return {
+                "status": "error",
+                "command": command,
+                "message": error_message or "GDB reported an error",
+                "result": parsed,
+            }
+        return {"status": "success", "command": command, "result": parsed}
 
     def _parse_responses(self, responses: list[dict]) -> dict[str, Any]:
         """Parse GDB/MI responses into a structured format."""
@@ -633,6 +663,7 @@ class GDBSession:
             "log": [],
             "output": [],
             "result": None,
+            "result_class": None,
             "notify": [],
         }
 
@@ -650,6 +681,10 @@ class GDBSession:
                 output_list.append(response.get("payload"))
             elif msg_type == "result":
                 parsed["result"] = response.get("payload")
+                # "done" | "error" | "running" | "connected" | "exit". Without
+                # this the caller cannot tell a failed command from one that
+                # produced no output.
+                parsed["result_class"] = response.get("message")
             elif msg_type == "notify":
                 notify_list: list[Any] = parsed["notify"]
                 notify_list.append(response.get("payload"))

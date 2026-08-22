@@ -1,7 +1,7 @@
 From 3515d7409d3b0186fe4f343519ca401412f0e3cb Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:52:56 -0600
-Subject: [PATCH 2/2] feat: watchpoints, catchpoints, fork control, stepi and
+Subject: [PATCH 2/3] feat: watchpoints, catchpoints, fork control, stepi and
  set_register
 
 Adds gdb_set_watchpoint, gdb_set_catchpoint, gdb_set_fork_mode,

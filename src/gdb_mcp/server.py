@@ -20,6 +20,25 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Debugger output is unbounded: 'x/100000i', a backtrace on a deep stack, or
+# 'info proc mappings' on a large process can each produce megabytes. A caller
+# working within a context window cannot use that, and a silent cut is worse
+# than a short answer because it reads as the whole story. Truncation says so.
+MAX_TOOL_OUTPUT = int(os.environ.get("GDB_MCP_MAX_OUTPUT", "200000"))
+
+
+def _cap(text: str) -> str:
+    """Truncate long output, keeping both ends and naming what was dropped."""
+    if len(text) <= MAX_TOOL_OUTPUT:
+        return text
+    half = MAX_TOOL_OUTPUT // 2
+    dropped = len(text) - MAX_TOOL_OUTPUT
+    return (text[:half]
+            + f"\n\n... [{dropped} characters omitted. Raise GDB_MCP_MAX_OUTPUT, or "
+              f"narrow the request - fewer instructions, a specific thread, a range.] ...\n\n"
+            + text[-half:])
+
+
 class SessionManager:
     """
     Manages multiple GDB debugging sessions.
@@ -818,7 +837,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
             else:
                 result = {"status": "error", "message": f"Unknown tool: {name}"}
 
-        result_text = json.dumps(result, indent=2)
+        # Capped at the single point every tool result leaves the server.
+        result_text = _cap(json.dumps(result, indent=2))
         return [TextContent(type="text", text=result_text)]
 
     except Exception as e:
