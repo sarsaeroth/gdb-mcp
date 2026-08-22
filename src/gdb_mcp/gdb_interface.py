@@ -1144,6 +1144,52 @@ class GDBSession:
 
         return {"status": "success", "thread_id": thread_id, "frame": frame, "variables": variables}
 
+    def attach(self, pid: int) -> dict[str, Any]:
+        """Attach to an already-running process.
+
+        Needed for anything that is already live: a service, a process spawned
+        by something else being watched, or one that injected itself somewhere
+        and cannot be launched fresh.
+
+        The process is stopped on attach, so breakpoints can be set before it
+        is resumed.
+
+        Args:
+            pid: Process id to attach to.
+        """
+        if pid <= 0:
+            return {"status": "error", "message": f"invalid pid: {pid}"}
+
+        result = self.execute_command(f"-target-attach {pid}")
+        if result.get("status") == "error":
+            # ptrace_scope is the usual cause and the default gdb error does
+            # not say so, which turns a one-line fix into a long detour.
+            return {
+                "status": "error",
+                "message": (
+                    f"Could not attach to pid {pid}. If permission was denied, either run "
+                    f"gdb as root or relax ptrace scope: "
+                    f"sysctl -w kernel.yama.ptrace_scope=0"
+                ),
+                "raw_result": result,
+            }
+        self.attached_pid = pid
+        return {"status": "success", "pid": pid,
+                "note": "Process is stopped; set breakpoints, then continue.",
+                "output": result.get("output", result)}
+
+    def detach(self) -> dict[str, Any]:
+        """Detach and leave the process running.
+
+        Distinct from stopping the session, which kills a launched target.
+        Detaching leaves an attached process alive and running.
+        """
+        result = self.execute_command("-target-detach")
+        pid = getattr(self, "attached_pid", None)
+        self.attached_pid = None
+        return {"status": result.get("status", "success"), "detached_pid": pid,
+                "output": result.get("output", result)}
+
     def set_watchpoint(
         self, expression: str, kind: str = "write", hardware: bool = True
     ) -> dict[str, Any]:

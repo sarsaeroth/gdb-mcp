@@ -1,0 +1,712 @@
+From 3515d7409d3b0186fe4f343519ca401412f0e3cb Mon Sep 17 00:00:00 2001
+From: Peter Clark <petergclark98@gmail.com>
+Date: Sat, 22 Aug 2026 04:52:56 -0600
+Subject: [PATCH 2/2] feat: watchpoints, catchpoints, fork control, stepi and
+ set_register
+
+Adds gdb_set_watchpoint, gdb_set_catchpoint, gdb_set_fork_mode,
+gdb_set_register, gdb_step_instruction and gdb_finish.
+
+Each covers a case the existing tools could not express:
+
+- Watchpoints break on ACCESS rather than execution, which is how you find
+  self-modifying and unpacking code without knowing where the unpacking loop
+  is. Verified on a target that decodes a buffer at runtime: a write
+  watchpoint on the buffer stopped inside the decode routine, located purely
+  by the write. Read watchpoints cover the inverse - code that reads
+  instructions it never executes.
+- catch syscall stops on syscalls however they were reached, which is the
+  behavioural tracing primitive; catch exec catches a process replacing its
+  own image.
+- follow-fork-mode matters more than it looks. gdb follows the PARENT by
+  default, so a target that forks and works in the child leaves the debugger
+  attached to a process with nothing left to do. It is a silent failure:
+  execution simply appears uneventful, with no error to notice.
+- stepi/nexti exist because step and next work on source lines, which a
+  stripped binary does not have. There the whole function is one line, so a
+  single 'step' runs all of it.
+- Registers were readable but not writable, so execution could be observed
+  but not redirected.
+
+Watchpoints default to hardware: software watchpoints single-step the entire
+program, which is slow enough to change behaviour in anything timing
+sensitive. The trade is a limit of four.
+---
+ ...-write-search-dump-to-file-disassemb.patch | 391 ++++++++++++++++++
+ src/gdb_mcp/gdb_interface.py                  | 121 ++++++
+ src/gdb_mcp/server.py                         | 115 ++++++
+ 3 files changed, 627 insertions(+)
+ create mode 100644 diff/0001-feat-memory-read-write-search-dump-to-file-disassemb.patch
+
+diff --git a/diff/0001-feat-memory-read-write-search-dump-to-file-disassemb.patch b/diff/0001-feat-memory-read-write-search-dump-to-file-disassemb.patch
+new file mode 100644
+index 0000000..6a86adf
+--- /dev/null
++++ b/diff/0001-feat-memory-read-write-search-dump-to-file-disassemb.patch
+@@ -0,0 +1,391 @@
++From 8162f9aaa9f8016c4d9491d493e6abc15a266da1 Mon Sep 17 00:00:00 2001
++From: Peter Clark <petergclark98@gmail.com>
++Date: Sat, 22 Aug 2026 04:51:06 -0600
++Subject: [PATCH] feat: memory read/write/search, dump-to-file, disassembly and
++ memory map
++
++The server had no memory access at all: 22 tools covering execution control,
++and nothing that could look at or change a byte. Everything here was reachable
++by sending raw text through gdb_execute_command, but untyped, so callers
++parsed free-form gdb output.
++
++Adds gdb_read_memory, gdb_write_memory, gdb_search_memory, gdb_dump_memory,
++gdb_disassemble and gdb_memory_map.
++
++gdb_dump_memory is the one that closes a real gap. A packer decrypts its
++payload into memory and that image never exists on disk, so dumping the region
++is the only way it becomes a file that static analysis can read.
++
++Three details that took a real gdb to get right:
++
++- gdb_write_memory reads the bytes back. A write onto a read-only page fails
++  quietly, and a silent no-op is worse than an error.
++- gdb_disassemble uses x/Ni for the count form. MI's -data-disassemble takes
++  only an address range, so estimating bytes-per-instruction returns the wrong
++  number of instructions - asking for 6 gave 2.
++- MI mode 4 groups instructions under source lines, so asm_insns holds
++  src_and_asm_line entries rather than instructions. Left alone, an
++  eleven-instruction function reports as 1. The output is flattened to a
++  consistent instruction list whichever form is used.
++
++Verified against gdb 17.1 on a compiled target: read the marker string back,
++patched it with write_memory, and confirmed the patch appeared in the file
++produced by dump_memory.
++---
++ diff/README.md               |  22 +++++
++ src/gdb_mcp/gdb_interface.py | 161 +++++++++++++++++++++++++++++++++++
++ src/gdb_mcp/server.py        | 123 ++++++++++++++++++++++++++
++ 3 files changed, 306 insertions(+)
++ create mode 100644 diff/README.md
++
++diff --git a/diff/README.md b/diff/README.md
++new file mode 100644
++index 0000000..fa6aa74
++--- /dev/null
+++++ b/diff/README.md
++@@ -0,0 +1,22 @@
+++# Patches for gdb-mcp
+++
+++Changes made in the Agentic-RE platform, exported for review and upstream push.
+++
+++- **Working copy:** `~/Agentic-RE/gdb-mcp` (git submodule)
+++- **Base commit these apply to:** `605220a4bbbbbe2e87629f29dc1136fb970f6525`
+++- **Upstream:** https://github.com/sarsaeroth/gdb-mcp
+++
+++## Applying
+++
+++```bash
+++cd ~/gdb-mcp
+++git checkout 605220a4bbbbbe2e87629f29dc1136fb970f6525
+++git am diff/*.patch
+++```
+++
+++Patches are `git format-patch` mailboxes, so `git am` preserves the message
+++and authorship. Commit hashes will differ from the working copy — `git am`
+++rewrites the committer and date — but the tree content is identical.
+++
+++If a patch does not apply, check you are on the base commit above rather than
+++on the branch tip; they are not always the same.
++diff --git a/src/gdb_mcp/gdb_interface.py b/src/gdb_mcp/gdb_interface.py
++index f44ef79..dddacfa 100644
++--- a/src/gdb_mcp/gdb_interface.py
+++++ b/src/gdb_mcp/gdb_interface.py
++@@ -1144,6 +1144,167 @@ class GDBSession:
++ 
++         return {"status": "success", "thread_id": thread_id, "frame": frame, "variables": variables}
++ 
+++    def read_memory(
+++        self, address: str, count: int = 64, fmt: str = "hex"
+++    ) -> dict[str, Any]:
+++        """Read raw bytes from the target's memory.
+++
+++        Args:
+++            address: Address or expression ("0x401000", "$sp", "&symbol").
+++            count: Number of bytes.
+++            fmt: "hex" for raw bytes via MI, or an x/ format letter
+++                ("s" strings, "i" instructions, "g" giant words, ...).
+++
+++        Returns:
+++            Dict with the memory contents.
+++        """
+++        if count <= 0:
+++            return {"status": "error", "message": f"count must be positive, got {count}"}
+++
+++        if fmt == "hex":
+++            # -data-read-memory-bytes returns contiguous hex, which is what you
+++            # want for carving a buffer back out.
+++            result = self.execute_command(f"-data-read-memory-bytes {address} {count}")
+++            mi = self._extract_mi_result(result)
+++            if result.get("status") == "error" or mi is None:
+++                return {"status": "error", "message": f"Could not read {count} bytes at {address}",
+++                        "raw_result": result}
+++            return {"status": "success", "address": address, "count": count, "memory": mi}
+++
+++        result = self.execute_command(f"x/{count}{fmt} {address}")
+++        return {"status": result.get("status", "success"), "address": address,
+++                "format": fmt, "output": result.get("output", result)}
+++
+++    def write_memory(self, address: str, hex_bytes: str) -> dict[str, Any]:
+++        """Write raw bytes to the target's memory.
+++
+++        Args:
+++            address: Destination address or expression.
+++            hex_bytes: Bytes as hex, with or without separators ("90 90" or "9090").
+++        """
+++        raw = hex_bytes.replace(" ", "").replace("0x", "").replace(",", "")
+++        if not raw or len(raw) % 2 or any(c not in "0123456789abcdefABCDEF" for c in raw):
+++            return {"status": "error",
+++                    "message": f"hex_bytes must be whole hex bytes, got {hex_bytes!r}"}
+++
+++        result = self.execute_command(f"-data-write-memory-bytes {address} {raw}")
+++        if result.get("status") == "error":
+++            return result
+++        # Read back: a write onto a read-only page can fail quietly, and a
+++        # silent no-op is worse than an error.
+++        verify = self.read_memory(address, len(raw) // 2, "hex")
+++        return {"status": "success", "address": address,
+++                "bytes_written": len(raw) // 2, "verification": verify}
+++
+++    def search_memory(
+++        self, pattern: str, start: str, length: str = "0x10000",
+++        pattern_type: str = "bytes",
+++    ) -> dict[str, Any]:
+++        """Search a memory range for a byte pattern or string.
+++
+++        Args:
+++            pattern: Hex bytes ("48 8b 05") or a literal string.
+++            start: Address to start from.
+++            length: How far to search, as a gdb expression.
+++            pattern_type: "bytes" or "string".
+++        """
+++        if pattern_type == "string":
+++            expr = f'"{pattern}"'
+++            spec = "find /s"
+++        elif pattern_type == "bytes":
+++            raw = pattern.replace(" ", "").replace("0x", "")
+++            if len(raw) % 2:
+++                return {"status": "error", "message": f"odd number of hex digits: {pattern!r}"}
+++            expr = ", ".join(f"0x{raw[i:i+2]}" for i in range(0, len(raw), 2))
+++            spec = "find /b"
+++        else:
+++            return {"status": "error",
+++                    "message": f"pattern_type must be bytes or string, got {pattern_type!r}"}
+++
+++        result = self.execute_command(f"{spec} {start}, +{length}, {expr}")
+++        return {"status": result.get("status", "success"), "pattern": pattern,
+++                "output": result.get("output", result)}
+++
+++    def dump_memory(self, start: str, end: str, path: str) -> dict[str, Any]:
+++        """Write a memory range to a file on the machine running gdb.
+++
+++        This is the unpacking primitive: a packer decrypts its payload into
+++        memory and that image never exists on disk, so dumping the region is
+++        the only way it reaches a file that static analysis can read.
+++
+++        Args:
+++            start: Start address or expression.
+++            end: End address or expression.
+++            path: Destination file.
+++        """
+++        result = self.execute_command(f"dump binary memory {path} {start} {end}")
+++        if result.get("status") == "error":
+++            return result
+++        return {"status": "success", "path": path, "start": start, "end": end,
+++                "output": result.get("output", result),
+++                "note": "Written on the machine running gdb, which for a guest session is inside the guest."}
+++
+++    def disassemble(
+++        self, address: Optional[str] = None, count: int = 16,
+++        start: Optional[str] = None, end: Optional[str] = None,
+++        whole_function: bool = False,
+++    ) -> dict[str, Any]:
+++        """Disassemble by instruction count, across a range, or a whole function.
+++
+++        Args:
+++            address: Address to disassemble from; defaults to the current pc.
+++            count: Exact number of instructions when using ``address``.
+++            start: Range start, used with ``end`` instead of ``address``.
+++            end: Range end.
+++            whole_function: Disassemble the entire function containing ``address``.
+++        """
+++        target = address or "$pc"
+++
+++        # Mode 4 carries opcodes and source when available and degrades cleanly
+++        # for stripped binaries, which is the usual case here.
+++        if whole_function:
+++            result = self.execute_command(f"-data-disassemble -a {target} -- 4")
+++        elif start and end:
+++            result = self.execute_command(f"-data-disassemble -s {start} -e {end} -- 4")
+++        else:
+++            # MI has no instruction-count form: -data-disassemble only takes an
+++            # address range, so a byte estimate silently returns the wrong
+++            # number of instructions. x/Ni honours the count exactly.
+++            result = self.execute_command(f"x/{count}i {target}")
+++            return {"status": result.get("status", "success"), "address": target,
+++                    "count": count, "output": result.get("output", result)}
+++
+++        mi = self._extract_mi_result(result)
+++        if result.get("status") == "error" or mi is None:
+++            return {"status": "error", "message": "Disassembly failed", "raw_result": result}
+++
+++        # Mode 4 groups instructions under source lines, so asm_insns holds
+++        # src_and_asm_line entries rather than instructions. Flatten it, or the
+++        # caller sees "1 instruction" for an eleven-instruction function and has
+++        # to know to descend into line_asm_insn.
+++        entries = mi.get("asm_insns", []) if isinstance(mi, dict) else []
+++        flat = []
+++        for entry in entries:
+++            if isinstance(entry, dict) and "line_asm_insn" in entry:
+++                for insn in entry["line_asm_insn"]:
+++                    insn = dict(insn)
+++                    insn.setdefault("line", entry.get("line"))
+++                    insn.setdefault("file", entry.get("file"))
+++                    flat.append(insn)
+++            else:
+++                flat.append(entry)
+++        return {"status": "success", "instructions": flat, "count": len(flat), "raw": mi}
+++
+++    def get_memory_map(self) -> dict[str, Any]:
+++        """List the target's mapped regions.
+++
+++        Regions that are writable *and* executable, or have no backing file,
+++        are where unpacked and injected code lives.
+++        """
+++        result = self.execute_command("info proc mappings")
+++        return {"status": result.get("status", "success"),
+++                "output": result.get("output", result)}
+++
++     def get_registers(self) -> dict[str, Any]:
++         """Get register values for current frame."""
++         result = self.execute_command("-data-list-register-values x")
++diff --git a/src/gdb_mcp/server.py b/src/gdb_mcp/server.py
++index 56f5bef..eed324e 100644
++--- a/src/gdb_mcp/server.py
+++++ b/src/gdb_mcp/server.py
++@@ -173,6 +173,48 @@ class CallFunctionArgs(BaseModel):
++     )
++ 
++ 
+++class ReadMemoryArgs(BaseModel):
+++    session_id: int = Field(..., description="Session ID from gdb_start_session")
+++    address: str = Field(..., description="Address or expression: 0x401000, $sp, &symbol")
+++    count: int = Field(64, description="Number of bytes (or units, for x/ formats)")
+++    format: str = Field(
+++        "hex",
+++        description=(
+++            "'hex' returns contiguous raw bytes, which is what you want to carve a "
+++            "buffer back out. Otherwise an x/ format letter: s strings, i "
+++            "instructions, g giant words, c chars."))
+++
+++
+++class WriteMemoryArgs(BaseModel):
+++    session_id: int = Field(..., description="Session ID from gdb_start_session")
+++    address: str = Field(..., description="Destination address or expression")
+++    hex_bytes: str = Field(..., description="Bytes as hex, e.g. '90 90 90' or '909090'")
+++
+++
+++class SearchMemoryArgs(BaseModel):
+++    session_id: int = Field(..., description="Session ID from gdb_start_session")
+++    pattern: str = Field(..., description="Hex bytes ('48 8b 05') or a literal string")
+++    start: str = Field(..., description="Address to start searching from")
+++    length: str = Field("0x10000", description="How far to search, as a gdb expression")
+++    pattern_type: str = Field("bytes", description="'bytes' or 'string'")
+++
+++
+++class DumpMemoryArgs(BaseModel):
+++    session_id: int = Field(..., description="Session ID from gdb_start_session")
+++    start: str = Field(..., description="Start address or expression")
+++    end: str = Field(..., description="End address or expression")
+++    path: str = Field(..., description="Destination file, on the machine running gdb")
+++
+++
+++class DisassembleArgs(BaseModel):
+++    session_id: int = Field(..., description="Session ID from gdb_start_session")
+++    address: Optional[str] = Field(None, description="Address to disassemble from; defaults to $pc")
+++    count: int = Field(16, description="Exact instruction count when using address")
+++    start: Optional[str] = Field(None, description="Range start, used with end")
+++    end: Optional[str] = Field(None, description="Range end")
+++    whole_function: bool = Field(False, description="Disassemble the whole containing function")
+++
+++
++ class SessionIdArgs(BaseModel):
++     """Arguments for tools that only need session_id."""
++ 
++@@ -403,6 +445,60 @@ async def list_tools() -> list[Tool]:
++             ),
++             inputSchema=SessionIdArgs.model_json_schema(),
++         ),
+++        Tool(
+++            name="gdb_read_memory",
+++            description=(
+++                "Read raw bytes from the target's memory. Use format='hex' to get contiguous "
+++                "bytes back, which is what you want when carving a decoded buffer out of a "
+++                "running process; other formats map to gdb's x/ letters."
+++            ),
+++            inputSchema=ReadMemoryArgs.model_json_schema(),
+++        ),
+++        Tool(
+++            name="gdb_write_memory",
+++            description=(
+++                "Write bytes to the target's memory - patch out a check, NOP a call, or clear a "
+++                "flag. The bytes are read back afterwards, because a write onto a read-only page "
+++                "fails quietly and a silent no-op is worse than an error."
+++            ),
+++            inputSchema=WriteMemoryArgs.model_json_schema(),
+++        ),
+++        Tool(
+++            name="gdb_search_memory",
+++            description=(
+++                "Search a memory range for a byte pattern or string. Useful for locating a "
+++                "decoded payload, a config blob, or a marker once it exists in memory but not "
+++                "on disk."
+++            ),
+++            inputSchema=SearchMemoryArgs.model_json_schema(),
+++        ),
+++        Tool(
+++            name="gdb_dump_memory",
+++            description=(
+++                "Write a memory range to a file. This is the unpacking primitive: a packer "
+++                "decrypts its payload into memory and that image never exists on disk, so "
+++                "dumping the region is the only way it becomes a file static analysis can read. "
+++                "The file is written on the machine running gdb."
+++            ),
+++            inputSchema=DumpMemoryArgs.model_json_schema(),
+++        ),
+++        Tool(
+++            name="gdb_disassemble",
+++            description=(
+++                "Disassemble by instruction count, across an address range, or a whole function. "
+++                "Returns a flat instruction list regardless of which form is used."
+++            ),
+++            inputSchema=DisassembleArgs.model_json_schema(),
+++        ),
+++        Tool(
+++            name="gdb_memory_map",
+++            description=(
+++                "List the target's mapped regions. Regions that are both writable and "
+++                "executable, or that have no backing file, are where unpacked and injected code "
+++                "lives."
+++            ),
+++            inputSchema=SessionIdArgs.model_json_schema(),
+++        ),
++         Tool(
++             name="gdb_stop_session",
++             description=(
++@@ -538,6 +634,33 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
++             elif name == "gdb_get_registers":
++                 result = session.get_registers()
++ 
+++            elif name == "gdb_read_memory":
+++                rm_args: ReadMemoryArgs = ReadMemoryArgs(**arguments)
+++                result = session.read_memory(rm_args.address, rm_args.count, rm_args.format)
+++
+++            elif name == "gdb_write_memory":
+++                wm_args: WriteMemoryArgs = WriteMemoryArgs(**arguments)
+++                result = session.write_memory(wm_args.address, wm_args.hex_bytes)
+++
+++            elif name == "gdb_search_memory":
+++                sm_args: SearchMemoryArgs = SearchMemoryArgs(**arguments)
+++                result = session.search_memory(
+++                    sm_args.pattern, sm_args.start, sm_args.length, sm_args.pattern_type)
+++
+++            elif name == "gdb_dump_memory":
+++                dm_args: DumpMemoryArgs = DumpMemoryArgs(**arguments)
+++                result = session.dump_memory(dm_args.start, dm_args.end, dm_args.path)
+++
+++            elif name == "gdb_disassemble":
+++                dis_args: DisassembleArgs = DisassembleArgs(**arguments)
+++                result = session.disassemble(
+++                    address=dis_args.address, count=dis_args.count,
+++                    start=dis_args.start, end=dis_args.end,
+++                    whole_function=dis_args.whole_function)
+++
+++            elif name == "gdb_memory_map":
+++                result = session.get_memory_map()
+++
++             elif name == "gdb_stop_session":
++                 result = session.stop()
++                 session_manager.remove_session(session_id)
++-- 
++2.53.0
++
+diff --git a/src/gdb_mcp/gdb_interface.py b/src/gdb_mcp/gdb_interface.py
+index dddacfa..8c985d1 100644
+--- a/src/gdb_mcp/gdb_interface.py
++++ b/src/gdb_mcp/gdb_interface.py
+@@ -1144,6 +1144,127 @@ class GDBSession:
+ 
+         return {"status": "success", "thread_id": thread_id, "frame": frame, "variables": variables}
+ 
++    def set_watchpoint(
++        self, expression: str, kind: str = "write", hardware: bool = True
++    ) -> dict[str, Any]:
++        """Break when a memory location is accessed rather than executed.
++
++        This is the tool for self-modifying and unpacking code: a write
++        watchpoint on a region fires the instant the unpacker touches it,
++        without needing to know where the unpacking loop lives.
++
++        A read watchpoint catches the opposite case - code that *reads*
++        instructions it never executes, which is how syscall numbers get
++        recovered from a stub that is then never called.
++
++        Args:
++            expression: What to watch: a variable, ``*0x401000``, or
++                ``*(char(*)[64])0x401000`` to cover a range.
++            kind: "write", "read", or "access" for both.
++            hardware: Use debug registers. Vastly faster - software
++                watchpoints single-step the whole program - but limited to
++                four, and to small regions.
++        """
++        verb = {"write": "watch", "read": "rwatch", "access": "awatch"}.get(kind)
++        if verb is None:
++            return {"status": "error",
++                    "message": f"kind must be write, read or access, got {kind!r}"}
++
++        # gdb picks hardware when it can; -location keeps the watch on the
++        # address rather than on a scope that may vanish.
++        if not hardware:
++            self.execute_command("set can-use-hw-watchpoints 0")
++        result = self.execute_command(f"{verb} -location {expression}")
++        if not hardware:
++            self.execute_command("set can-use-hw-watchpoints 1")
++
++        if result.get("status") == "error":
++            return result
++        return {"status": "success", "kind": kind, "expression": expression,
++                "hardware": hardware, "output": result.get("output", result)}
++
++    def set_catchpoint(self, event: str, argument: Optional[str] = None) -> dict[str, Any]:
++        """Break on an event rather than a location.
++
++        ``catch syscall`` is the behavioural tracing primitive: it stops on
++        every syscall, or on one named family, regardless of how the call was
++        reached.
++
++        Args:
++            event: "syscall", "exec", "fork", "vfork", "load", "unload",
++                "signal", "throw".
++            argument: Optional qualifier, e.g. a syscall name or number.
++        """
++        allowed = {"syscall", "exec", "fork", "vfork", "load", "unload", "signal", "throw"}
++        if event not in allowed:
++            return {"status": "error",
++                    "message": f"event must be one of {sorted(allowed)}, got {event!r}"}
++        command = f"catch {event}" + (f" {argument}" if argument else "")
++        result = self.execute_command(command)
++        if result.get("status") == "error":
++            return result
++        return {"status": "success", "event": event, "argument": argument,
++                "output": result.get("output", result)}
++
++    def set_fork_mode(self, follow: str = "child", detach: bool = True) -> dict[str, Any]:
++        """Choose which process to follow across fork().
++
++        gdb follows the **parent** by default, so a sample that forks and does
++        its work in the child leaves the debugger watching a process that has
++        nothing left to do. This is a silent failure: execution simply looks
++        uneventful.
++
++        Args:
++            follow: "child" or "parent".
++            detach: Detach from the other process. Set False to keep both
++                under control, which needs a gdb built with multi-inferior
++                support.
++        """
++        if follow not in ("child", "parent"):
++            return {"status": "error",
++                    "message": f"follow must be child or parent, got {follow!r}"}
++        r1 = self.execute_command(f"set follow-fork-mode {follow}")
++        r2 = self.execute_command(f"set detach-on-fork {'on' if detach else 'off'}")
++        return {"status": "success", "follow_fork_mode": follow,
++                "detach_on_fork": detach,
++                "output": [r1.get("output"), r2.get("output")]}
++
++    def set_register(self, name: str, value: str) -> dict[str, Any]:
++        """Set a CPU register.
++
++        Args:
++            name: Register name with or without ``$`` (``rip``, ``$eax``).
++            value: New value as a gdb expression.
++        """
++        reg = name if name.startswith("$") else f"${name}"
++        result = self.execute_command(f"set var {reg} = {value}")
++        if result.get("status") == "error":
++            return result
++        return {"status": "success", "register": reg, "value": value,
++                "registers": self.get_registers()}
++
++    def step_instruction(self, over: bool = False, count: int = 1) -> dict[str, Any]:
++        """Step one machine instruction.
++
++        The existing step/next work on source lines, which do not exist for a
++        stripped binary - the whole function is one "line", so a single step
++        runs all of it.
++
++        Args:
++            over: Step over calls (nexti) rather than into them (stepi).
++            count: Instructions to step.
++        """
++        verb = "nexti" if over else "stepi"
++        result = self.execute_command(f"{verb} {max(1, count)}")
++        return {"status": result.get("status", "success"), "stepped": verb,
++                "count": count, "output": result.get("output", result)}
++
++    def finish_frame(self) -> dict[str, Any]:
++        """Run until the current function returns, then report the value."""
++        result = self.execute_command("finish")
++        return {"status": result.get("status", "success"),
++                "output": result.get("output", result)}
++
+     def read_memory(
+         self, address: str, count: int = 64, fmt: str = "hex"
+     ) -> dict[str, Any]:
+diff --git a/src/gdb_mcp/server.py b/src/gdb_mcp/server.py
+index eed324e..9b2ac7c 100644
+--- a/src/gdb_mcp/server.py
++++ b/src/gdb_mcp/server.py
+@@ -215,6 +215,46 @@ class DisassembleArgs(BaseModel):
+     whole_function: bool = Field(False, description="Disassemble the whole containing function")
+ 
+ 
++class SetWatchpointArgs(BaseModel):
++    session_id: int = Field(..., description="Session ID from gdb_start_session")
++    expression: str = Field(
++        ...,
++        description=(
++            "What to watch: a variable, *0x401000, or a cast covering a range such as "
++            "*(char(*)[64])0x401000"))
++    kind: str = Field("write", description="'write', 'read', or 'access' for both")
++    hardware: bool = Field(
++        True,
++        description=(
++            "Use CPU debug registers. Far faster - software watchpoints single-step the "
++            "whole program - but limited to four and to small regions."))
++
++
++class SetCatchpointArgs(BaseModel):
++    session_id: int = Field(..., description="Session ID from gdb_start_session")
++    event: str = Field(
++        ..., description="syscall, exec, fork, vfork, load, unload, signal, or throw")
++    argument: Optional[str] = Field(None, description="Optional qualifier, e.g. a syscall name")
++
++
++class ForkModeArgs(BaseModel):
++    session_id: int = Field(..., description="Session ID from gdb_start_session")
++    follow: str = Field("child", description="'child' or 'parent'")
++    detach: bool = Field(True, description="Detach from the process not being followed")
++
++
++class SetRegisterArgs(BaseModel):
++    session_id: int = Field(..., description="Session ID from gdb_start_session")
++    name: str = Field(..., description="Register name, with or without $: rip, $eax")
++    value: str = Field(..., description="New value as a gdb expression")
++
++
++class StepInstructionArgs(BaseModel):
++    session_id: int = Field(..., description="Session ID from gdb_start_session")
++    over: bool = Field(False, description="Step over calls (nexti) rather than into them (stepi)")
++    count: int = Field(1, description="Instructions to step")
++
++
+ class SessionIdArgs(BaseModel):
+     """Arguments for tools that only need session_id."""
+ 
+@@ -499,6 +539,58 @@ async def list_tools() -> list[Tool]:
+             ),
+             inputSchema=SessionIdArgs.model_json_schema(),
+         ),
++        Tool(
++            name="gdb_set_watchpoint",
++            description=(
++                "Break when memory is accessed rather than executed. This is the tool for "
++                "self-modifying and unpacking code: a write watchpoint on a buffer fires the "
++                "instant the unpacker touches it, without knowing where the unpacking loop is. "
++                "A read watchpoint catches the opposite - code that reads instructions it never "
++                "executes, such as recovering a syscall number from a stub it does not call."
++            ),
++            inputSchema=SetWatchpointArgs.model_json_schema(),
++        ),
++        Tool(
++            name="gdb_set_catchpoint",
++            description=(
++                "Break on an event rather than a location. 'catch syscall' is the behavioural "
++                "tracing primitive - it stops on every syscall, or one named family, however the "
++                "call was reached. 'catch exec' catches a process replacing its own image."
++            ),
++            inputSchema=SetCatchpointArgs.model_json_schema(),
++        ),
++        Tool(
++            name="gdb_set_fork_mode",
++            description=(
++                "Choose which process to follow across fork(). gdb follows the PARENT by "
++                "default, so a sample that forks and works in the child leaves the debugger "
++                "watching a process with nothing left to do - a silent failure where execution "
++                "just looks uneventful."
++            ),
++            inputSchema=ForkModeArgs.model_json_schema(),
++        ),
++        Tool(
++            name="gdb_set_register",
++            description=(
++                "Set a CPU register - redirect execution, force a branch, or fake a return "
++                "value. Registers were previously readable but not writable."
++            ),
++            inputSchema=SetRegisterArgs.model_json_schema(),
++        ),
++        Tool(
++            name="gdb_step_instruction",
++            description=(
++                "Step one machine instruction (stepi/nexti). The existing step and next work on "
++                "source lines, which do not exist for a stripped binary: the whole function is "
++                "one line, so a single step runs all of it."
++            ),
++            inputSchema=StepInstructionArgs.model_json_schema(),
++        ),
++        Tool(
++            name="gdb_finish",
++            description="Run until the current function returns and report the return value.",
++            inputSchema=SessionIdArgs.model_json_schema(),
++        ),
+         Tool(
+             name="gdb_stop_session",
+             description=(
+@@ -634,6 +726,29 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
+             elif name == "gdb_get_registers":
+                 result = session.get_registers()
+ 
++            elif name == "gdb_set_watchpoint":
++                wp_args: SetWatchpointArgs = SetWatchpointArgs(**arguments)
++                result = session.set_watchpoint(wp_args.expression, wp_args.kind, wp_args.hardware)
++
++            elif name == "gdb_set_catchpoint":
++                cp_args: SetCatchpointArgs = SetCatchpointArgs(**arguments)
++                result = session.set_catchpoint(cp_args.event, cp_args.argument)
++
++            elif name == "gdb_set_fork_mode":
++                fk_args: ForkModeArgs = ForkModeArgs(**arguments)
++                result = session.set_fork_mode(fk_args.follow, fk_args.detach)
++
++            elif name == "gdb_set_register":
++                sr_args: SetRegisterArgs = SetRegisterArgs(**arguments)
++                result = session.set_register(sr_args.name, sr_args.value)
++
++            elif name == "gdb_step_instruction":
++                si_args: StepInstructionArgs = StepInstructionArgs(**arguments)
++                result = session.step_instruction(si_args.over, si_args.count)
++
++            elif name == "gdb_finish":
++                result = session.finish_frame()
++
+             elif name == "gdb_read_memory":
+                 rm_args: ReadMemoryArgs = ReadMemoryArgs(**arguments)
+                 result = session.read_memory(rm_args.address, rm_args.count, rm_args.format)
+-- 
+2.53.0
+

@@ -255,6 +255,11 @@ class StepInstructionArgs(BaseModel):
     count: int = Field(1, description="Instructions to step")
 
 
+class AttachArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    pid: int = Field(..., description="Process id to attach to")
+
+
 class SessionIdArgs(BaseModel):
     """Arguments for tools that only need session_id."""
 
@@ -592,6 +597,25 @@ async def list_tools() -> list[Tool]:
             inputSchema=SessionIdArgs.model_json_schema(),
         ),
         Tool(
+            name="gdb_attach",
+            description=(
+                "Attach to an already-running process by pid. gdb_start_session can load an "
+                "executable or a core file but cannot reach a live process, so anything already "
+                "running - a service, a process spawned by something else, or one that injected "
+                "itself - was previously out of reach. The process stops on attach, so "
+                "breakpoints can be set before resuming it."
+            ),
+            inputSchema=AttachArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_detach",
+            description=(
+                "Detach and leave the process running. Distinct from gdb_stop_session, which "
+                "kills a launched target; detaching leaves an attached process alive."
+            ),
+            inputSchema=SessionIdArgs.model_json_schema(),
+        ),
+        Tool(
             name="gdb_stop_session",
             description=(
                 "Stop the current GDB session and clean up resources. "
@@ -725,6 +749,13 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
 
             elif name == "gdb_get_registers":
                 result = session.get_registers()
+
+            elif name == "gdb_attach":
+                at_args: AttachArgs = AttachArgs(**arguments)
+                result = session.attach(at_args.pid)
+
+            elif name == "gdb_detach":
+                result = session.detach()
 
             elif name == "gdb_set_watchpoint":
                 wp_args: SetWatchpointArgs = SetWatchpointArgs(**arguments)
