@@ -173,6 +173,48 @@ class CallFunctionArgs(BaseModel):
     )
 
 
+class ReadMemoryArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    address: str = Field(..., description="Address or expression: 0x401000, $sp, &symbol")
+    count: int = Field(64, description="Number of bytes (or units, for x/ formats)")
+    format: str = Field(
+        "hex",
+        description=(
+            "'hex' returns contiguous raw bytes, which is what you want to carve a "
+            "buffer back out. Otherwise an x/ format letter: s strings, i "
+            "instructions, g giant words, c chars."))
+
+
+class WriteMemoryArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    address: str = Field(..., description="Destination address or expression")
+    hex_bytes: str = Field(..., description="Bytes as hex, e.g. '90 90 90' or '909090'")
+
+
+class SearchMemoryArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    pattern: str = Field(..., description="Hex bytes ('48 8b 05') or a literal string")
+    start: str = Field(..., description="Address to start searching from")
+    length: str = Field("0x10000", description="How far to search, as a gdb expression")
+    pattern_type: str = Field("bytes", description="'bytes' or 'string'")
+
+
+class DumpMemoryArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    start: str = Field(..., description="Start address or expression")
+    end: str = Field(..., description="End address or expression")
+    path: str = Field(..., description="Destination file, on the machine running gdb")
+
+
+class DisassembleArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    address: Optional[str] = Field(None, description="Address to disassemble from; defaults to $pc")
+    count: int = Field(16, description="Exact instruction count when using address")
+    start: Optional[str] = Field(None, description="Range start, used with end")
+    end: Optional[str] = Field(None, description="Range end")
+    whole_function: bool = Field(False, description="Disassemble the whole containing function")
+
+
 class SessionIdArgs(BaseModel):
     """Arguments for tools that only need session_id."""
 
@@ -404,6 +446,60 @@ async def list_tools() -> list[Tool]:
             inputSchema=SessionIdArgs.model_json_schema(),
         ),
         Tool(
+            name="gdb_read_memory",
+            description=(
+                "Read raw bytes from the target's memory. Use format='hex' to get contiguous "
+                "bytes back, which is what you want when carving a decoded buffer out of a "
+                "running process; other formats map to gdb's x/ letters."
+            ),
+            inputSchema=ReadMemoryArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_write_memory",
+            description=(
+                "Write bytes to the target's memory - patch out a check, NOP a call, or clear a "
+                "flag. The bytes are read back afterwards, because a write onto a read-only page "
+                "fails quietly and a silent no-op is worse than an error."
+            ),
+            inputSchema=WriteMemoryArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_search_memory",
+            description=(
+                "Search a memory range for a byte pattern or string. Useful for locating a "
+                "decoded payload, a config blob, or a marker once it exists in memory but not "
+                "on disk."
+            ),
+            inputSchema=SearchMemoryArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_dump_memory",
+            description=(
+                "Write a memory range to a file. This is the unpacking primitive: a packer "
+                "decrypts its payload into memory and that image never exists on disk, so "
+                "dumping the region is the only way it becomes a file static analysis can read. "
+                "The file is written on the machine running gdb."
+            ),
+            inputSchema=DumpMemoryArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_disassemble",
+            description=(
+                "Disassemble by instruction count, across an address range, or a whole function. "
+                "Returns a flat instruction list regardless of which form is used."
+            ),
+            inputSchema=DisassembleArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_memory_map",
+            description=(
+                "List the target's mapped regions. Regions that are both writable and "
+                "executable, or that have no backing file, are where unpacked and injected code "
+                "lives."
+            ),
+            inputSchema=SessionIdArgs.model_json_schema(),
+        ),
+        Tool(
             name="gdb_stop_session",
             description=(
                 "Stop the current GDB session and clean up resources. "
@@ -537,6 +633,33 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
 
             elif name == "gdb_get_registers":
                 result = session.get_registers()
+
+            elif name == "gdb_read_memory":
+                rm_args: ReadMemoryArgs = ReadMemoryArgs(**arguments)
+                result = session.read_memory(rm_args.address, rm_args.count, rm_args.format)
+
+            elif name == "gdb_write_memory":
+                wm_args: WriteMemoryArgs = WriteMemoryArgs(**arguments)
+                result = session.write_memory(wm_args.address, wm_args.hex_bytes)
+
+            elif name == "gdb_search_memory":
+                sm_args: SearchMemoryArgs = SearchMemoryArgs(**arguments)
+                result = session.search_memory(
+                    sm_args.pattern, sm_args.start, sm_args.length, sm_args.pattern_type)
+
+            elif name == "gdb_dump_memory":
+                dm_args: DumpMemoryArgs = DumpMemoryArgs(**arguments)
+                result = session.dump_memory(dm_args.start, dm_args.end, dm_args.path)
+
+            elif name == "gdb_disassemble":
+                dis_args: DisassembleArgs = DisassembleArgs(**arguments)
+                result = session.disassemble(
+                    address=dis_args.address, count=dis_args.count,
+                    start=dis_args.start, end=dis_args.end,
+                    whole_function=dis_args.whole_function)
+
+            elif name == "gdb_memory_map":
+                result = session.get_memory_map()
 
             elif name == "gdb_stop_session":
                 result = session.stop()

@@ -1144,6 +1144,167 @@ class GDBSession:
 
         return {"status": "success", "thread_id": thread_id, "frame": frame, "variables": variables}
 
+    def read_memory(
+        self, address: str, count: int = 64, fmt: str = "hex"
+    ) -> dict[str, Any]:
+        """Read raw bytes from the target's memory.
+
+        Args:
+            address: Address or expression ("0x401000", "$sp", "&symbol").
+            count: Number of bytes.
+            fmt: "hex" for raw bytes via MI, or an x/ format letter
+                ("s" strings, "i" instructions, "g" giant words, ...).
+
+        Returns:
+            Dict with the memory contents.
+        """
+        if count <= 0:
+            return {"status": "error", "message": f"count must be positive, got {count}"}
+
+        if fmt == "hex":
+            # -data-read-memory-bytes returns contiguous hex, which is what you
+            # want for carving a buffer back out.
+            result = self.execute_command(f"-data-read-memory-bytes {address} {count}")
+            mi = self._extract_mi_result(result)
+            if result.get("status") == "error" or mi is None:
+                return {"status": "error", "message": f"Could not read {count} bytes at {address}",
+                        "raw_result": result}
+            return {"status": "success", "address": address, "count": count, "memory": mi}
+
+        result = self.execute_command(f"x/{count}{fmt} {address}")
+        return {"status": result.get("status", "success"), "address": address,
+                "format": fmt, "output": result.get("output", result)}
+
+    def write_memory(self, address: str, hex_bytes: str) -> dict[str, Any]:
+        """Write raw bytes to the target's memory.
+
+        Args:
+            address: Destination address or expression.
+            hex_bytes: Bytes as hex, with or without separators ("90 90" or "9090").
+        """
+        raw = hex_bytes.replace(" ", "").replace("0x", "").replace(",", "")
+        if not raw or len(raw) % 2 or any(c not in "0123456789abcdefABCDEF" for c in raw):
+            return {"status": "error",
+                    "message": f"hex_bytes must be whole hex bytes, got {hex_bytes!r}"}
+
+        result = self.execute_command(f"-data-write-memory-bytes {address} {raw}")
+        if result.get("status") == "error":
+            return result
+        # Read back: a write onto a read-only page can fail quietly, and a
+        # silent no-op is worse than an error.
+        verify = self.read_memory(address, len(raw) // 2, "hex")
+        return {"status": "success", "address": address,
+                "bytes_written": len(raw) // 2, "verification": verify}
+
+    def search_memory(
+        self, pattern: str, start: str, length: str = "0x10000",
+        pattern_type: str = "bytes",
+    ) -> dict[str, Any]:
+        """Search a memory range for a byte pattern or string.
+
+        Args:
+            pattern: Hex bytes ("48 8b 05") or a literal string.
+            start: Address to start from.
+            length: How far to search, as a gdb expression.
+            pattern_type: "bytes" or "string".
+        """
+        if pattern_type == "string":
+            expr = f'"{pattern}"'
+            spec = "find /s"
+        elif pattern_type == "bytes":
+            raw = pattern.replace(" ", "").replace("0x", "")
+            if len(raw) % 2:
+                return {"status": "error", "message": f"odd number of hex digits: {pattern!r}"}
+            expr = ", ".join(f"0x{raw[i:i+2]}" for i in range(0, len(raw), 2))
+            spec = "find /b"
+        else:
+            return {"status": "error",
+                    "message": f"pattern_type must be bytes or string, got {pattern_type!r}"}
+
+        result = self.execute_command(f"{spec} {start}, +{length}, {expr}")
+        return {"status": result.get("status", "success"), "pattern": pattern,
+                "output": result.get("output", result)}
+
+    def dump_memory(self, start: str, end: str, path: str) -> dict[str, Any]:
+        """Write a memory range to a file on the machine running gdb.
+
+        This is the unpacking primitive: a packer decrypts its payload into
+        memory and that image never exists on disk, so dumping the region is
+        the only way it reaches a file that static analysis can read.
+
+        Args:
+            start: Start address or expression.
+            end: End address or expression.
+            path: Destination file.
+        """
+        result = self.execute_command(f"dump binary memory {path} {start} {end}")
+        if result.get("status") == "error":
+            return result
+        return {"status": "success", "path": path, "start": start, "end": end,
+                "output": result.get("output", result),
+                "note": "Written on the machine running gdb, which for a guest session is inside the guest."}
+
+    def disassemble(
+        self, address: Optional[str] = None, count: int = 16,
+        start: Optional[str] = None, end: Optional[str] = None,
+        whole_function: bool = False,
+    ) -> dict[str, Any]:
+        """Disassemble by instruction count, across a range, or a whole function.
+
+        Args:
+            address: Address to disassemble from; defaults to the current pc.
+            count: Exact number of instructions when using ``address``.
+            start: Range start, used with ``end`` instead of ``address``.
+            end: Range end.
+            whole_function: Disassemble the entire function containing ``address``.
+        """
+        target = address or "$pc"
+
+        # Mode 4 carries opcodes and source when available and degrades cleanly
+        # for stripped binaries, which is the usual case here.
+        if whole_function:
+            result = self.execute_command(f"-data-disassemble -a {target} -- 4")
+        elif start and end:
+            result = self.execute_command(f"-data-disassemble -s {start} -e {end} -- 4")
+        else:
+            # MI has no instruction-count form: -data-disassemble only takes an
+            # address range, so a byte estimate silently returns the wrong
+            # number of instructions. x/Ni honours the count exactly.
+            result = self.execute_command(f"x/{count}i {target}")
+            return {"status": result.get("status", "success"), "address": target,
+                    "count": count, "output": result.get("output", result)}
+
+        mi = self._extract_mi_result(result)
+        if result.get("status") == "error" or mi is None:
+            return {"status": "error", "message": "Disassembly failed", "raw_result": result}
+
+        # Mode 4 groups instructions under source lines, so asm_insns holds
+        # src_and_asm_line entries rather than instructions. Flatten it, or the
+        # caller sees "1 instruction" for an eleven-instruction function and has
+        # to know to descend into line_asm_insn.
+        entries = mi.get("asm_insns", []) if isinstance(mi, dict) else []
+        flat = []
+        for entry in entries:
+            if isinstance(entry, dict) and "line_asm_insn" in entry:
+                for insn in entry["line_asm_insn"]:
+                    insn = dict(insn)
+                    insn.setdefault("line", entry.get("line"))
+                    insn.setdefault("file", entry.get("file"))
+                    flat.append(insn)
+            else:
+                flat.append(entry)
+        return {"status": "success", "instructions": flat, "count": len(flat), "raw": mi}
+
+    def get_memory_map(self) -> dict[str, Any]:
+        """List the target's mapped regions.
+
+        Regions that are writable *and* executable, or have no backing file,
+        are where unpacked and injected code lives.
+        """
+        result = self.execute_command("info proc mappings")
+        return {"status": result.get("status", "success"),
+                "output": result.get("output", result)}
+
     def get_registers(self) -> dict[str, Any]:
         """Get register values for current frame."""
         result = self.execute_command("-data-list-register-values x")
