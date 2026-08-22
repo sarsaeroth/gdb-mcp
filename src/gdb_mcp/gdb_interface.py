@@ -1144,6 +1144,127 @@ class GDBSession:
 
         return {"status": "success", "thread_id": thread_id, "frame": frame, "variables": variables}
 
+    def set_watchpoint(
+        self, expression: str, kind: str = "write", hardware: bool = True
+    ) -> dict[str, Any]:
+        """Break when a memory location is accessed rather than executed.
+
+        This is the tool for self-modifying and unpacking code: a write
+        watchpoint on a region fires the instant the unpacker touches it,
+        without needing to know where the unpacking loop lives.
+
+        A read watchpoint catches the opposite case - code that *reads*
+        instructions it never executes, which is how syscall numbers get
+        recovered from a stub that is then never called.
+
+        Args:
+            expression: What to watch: a variable, ``*0x401000``, or
+                ``*(char(*)[64])0x401000`` to cover a range.
+            kind: "write", "read", or "access" for both.
+            hardware: Use debug registers. Vastly faster - software
+                watchpoints single-step the whole program - but limited to
+                four, and to small regions.
+        """
+        verb = {"write": "watch", "read": "rwatch", "access": "awatch"}.get(kind)
+        if verb is None:
+            return {"status": "error",
+                    "message": f"kind must be write, read or access, got {kind!r}"}
+
+        # gdb picks hardware when it can; -location keeps the watch on the
+        # address rather than on a scope that may vanish.
+        if not hardware:
+            self.execute_command("set can-use-hw-watchpoints 0")
+        result = self.execute_command(f"{verb} -location {expression}")
+        if not hardware:
+            self.execute_command("set can-use-hw-watchpoints 1")
+
+        if result.get("status") == "error":
+            return result
+        return {"status": "success", "kind": kind, "expression": expression,
+                "hardware": hardware, "output": result.get("output", result)}
+
+    def set_catchpoint(self, event: str, argument: Optional[str] = None) -> dict[str, Any]:
+        """Break on an event rather than a location.
+
+        ``catch syscall`` is the behavioural tracing primitive: it stops on
+        every syscall, or on one named family, regardless of how the call was
+        reached.
+
+        Args:
+            event: "syscall", "exec", "fork", "vfork", "load", "unload",
+                "signal", "throw".
+            argument: Optional qualifier, e.g. a syscall name or number.
+        """
+        allowed = {"syscall", "exec", "fork", "vfork", "load", "unload", "signal", "throw"}
+        if event not in allowed:
+            return {"status": "error",
+                    "message": f"event must be one of {sorted(allowed)}, got {event!r}"}
+        command = f"catch {event}" + (f" {argument}" if argument else "")
+        result = self.execute_command(command)
+        if result.get("status") == "error":
+            return result
+        return {"status": "success", "event": event, "argument": argument,
+                "output": result.get("output", result)}
+
+    def set_fork_mode(self, follow: str = "child", detach: bool = True) -> dict[str, Any]:
+        """Choose which process to follow across fork().
+
+        gdb follows the **parent** by default, so a sample that forks and does
+        its work in the child leaves the debugger watching a process that has
+        nothing left to do. This is a silent failure: execution simply looks
+        uneventful.
+
+        Args:
+            follow: "child" or "parent".
+            detach: Detach from the other process. Set False to keep both
+                under control, which needs a gdb built with multi-inferior
+                support.
+        """
+        if follow not in ("child", "parent"):
+            return {"status": "error",
+                    "message": f"follow must be child or parent, got {follow!r}"}
+        r1 = self.execute_command(f"set follow-fork-mode {follow}")
+        r2 = self.execute_command(f"set detach-on-fork {'on' if detach else 'off'}")
+        return {"status": "success", "follow_fork_mode": follow,
+                "detach_on_fork": detach,
+                "output": [r1.get("output"), r2.get("output")]}
+
+    def set_register(self, name: str, value: str) -> dict[str, Any]:
+        """Set a CPU register.
+
+        Args:
+            name: Register name with or without ``$`` (``rip``, ``$eax``).
+            value: New value as a gdb expression.
+        """
+        reg = name if name.startswith("$") else f"${name}"
+        result = self.execute_command(f"set var {reg} = {value}")
+        if result.get("status") == "error":
+            return result
+        return {"status": "success", "register": reg, "value": value,
+                "registers": self.get_registers()}
+
+    def step_instruction(self, over: bool = False, count: int = 1) -> dict[str, Any]:
+        """Step one machine instruction.
+
+        The existing step/next work on source lines, which do not exist for a
+        stripped binary - the whole function is one "line", so a single step
+        runs all of it.
+
+        Args:
+            over: Step over calls (nexti) rather than into them (stepi).
+            count: Instructions to step.
+        """
+        verb = "nexti" if over else "stepi"
+        result = self.execute_command(f"{verb} {max(1, count)}")
+        return {"status": result.get("status", "success"), "stepped": verb,
+                "count": count, "output": result.get("output", result)}
+
+    def finish_frame(self) -> dict[str, Any]:
+        """Run until the current function returns, then report the value."""
+        result = self.execute_command("finish")
+        return {"status": result.get("status", "success"),
+                "output": result.get("output", result)}
+
     def read_memory(
         self, address: str, count: int = 64, fmt: str = "hex"
     ) -> dict[str, Any]:

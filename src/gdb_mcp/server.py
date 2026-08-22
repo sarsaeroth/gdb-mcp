@@ -215,6 +215,46 @@ class DisassembleArgs(BaseModel):
     whole_function: bool = Field(False, description="Disassemble the whole containing function")
 
 
+class SetWatchpointArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    expression: str = Field(
+        ...,
+        description=(
+            "What to watch: a variable, *0x401000, or a cast covering a range such as "
+            "*(char(*)[64])0x401000"))
+    kind: str = Field("write", description="'write', 'read', or 'access' for both")
+    hardware: bool = Field(
+        True,
+        description=(
+            "Use CPU debug registers. Far faster - software watchpoints single-step the "
+            "whole program - but limited to four and to small regions."))
+
+
+class SetCatchpointArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    event: str = Field(
+        ..., description="syscall, exec, fork, vfork, load, unload, signal, or throw")
+    argument: Optional[str] = Field(None, description="Optional qualifier, e.g. a syscall name")
+
+
+class ForkModeArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    follow: str = Field("child", description="'child' or 'parent'")
+    detach: bool = Field(True, description="Detach from the process not being followed")
+
+
+class SetRegisterArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    name: str = Field(..., description="Register name, with or without $: rip, $eax")
+    value: str = Field(..., description="New value as a gdb expression")
+
+
+class StepInstructionArgs(BaseModel):
+    session_id: int = Field(..., description="Session ID from gdb_start_session")
+    over: bool = Field(False, description="Step over calls (nexti) rather than into them (stepi)")
+    count: int = Field(1, description="Instructions to step")
+
+
 class SessionIdArgs(BaseModel):
     """Arguments for tools that only need session_id."""
 
@@ -500,6 +540,58 @@ async def list_tools() -> list[Tool]:
             inputSchema=SessionIdArgs.model_json_schema(),
         ),
         Tool(
+            name="gdb_set_watchpoint",
+            description=(
+                "Break when memory is accessed rather than executed. This is the tool for "
+                "self-modifying and unpacking code: a write watchpoint on a buffer fires the "
+                "instant the unpacker touches it, without knowing where the unpacking loop is. "
+                "A read watchpoint catches the opposite - code that reads instructions it never "
+                "executes, such as recovering a syscall number from a stub it does not call."
+            ),
+            inputSchema=SetWatchpointArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_set_catchpoint",
+            description=(
+                "Break on an event rather than a location. 'catch syscall' is the behavioural "
+                "tracing primitive - it stops on every syscall, or one named family, however the "
+                "call was reached. 'catch exec' catches a process replacing its own image."
+            ),
+            inputSchema=SetCatchpointArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_set_fork_mode",
+            description=(
+                "Choose which process to follow across fork(). gdb follows the PARENT by "
+                "default, so a sample that forks and works in the child leaves the debugger "
+                "watching a process with nothing left to do - a silent failure where execution "
+                "just looks uneventful."
+            ),
+            inputSchema=ForkModeArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_set_register",
+            description=(
+                "Set a CPU register - redirect execution, force a branch, or fake a return "
+                "value. Registers were previously readable but not writable."
+            ),
+            inputSchema=SetRegisterArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_step_instruction",
+            description=(
+                "Step one machine instruction (stepi/nexti). The existing step and next work on "
+                "source lines, which do not exist for a stripped binary: the whole function is "
+                "one line, so a single step runs all of it."
+            ),
+            inputSchema=StepInstructionArgs.model_json_schema(),
+        ),
+        Tool(
+            name="gdb_finish",
+            description="Run until the current function returns and report the return value.",
+            inputSchema=SessionIdArgs.model_json_schema(),
+        ),
+        Tool(
             name="gdb_stop_session",
             description=(
                 "Stop the current GDB session and clean up resources. "
@@ -633,6 +725,29 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
 
             elif name == "gdb_get_registers":
                 result = session.get_registers()
+
+            elif name == "gdb_set_watchpoint":
+                wp_args: SetWatchpointArgs = SetWatchpointArgs(**arguments)
+                result = session.set_watchpoint(wp_args.expression, wp_args.kind, wp_args.hardware)
+
+            elif name == "gdb_set_catchpoint":
+                cp_args: SetCatchpointArgs = SetCatchpointArgs(**arguments)
+                result = session.set_catchpoint(cp_args.event, cp_args.argument)
+
+            elif name == "gdb_set_fork_mode":
+                fk_args: ForkModeArgs = ForkModeArgs(**arguments)
+                result = session.set_fork_mode(fk_args.follow, fk_args.detach)
+
+            elif name == "gdb_set_register":
+                sr_args: SetRegisterArgs = SetRegisterArgs(**arguments)
+                result = session.set_register(sr_args.name, sr_args.value)
+
+            elif name == "gdb_step_instruction":
+                si_args: StepInstructionArgs = StepInstructionArgs(**arguments)
+                result = session.step_instruction(si_args.over, si_args.count)
+
+            elif name == "gdb_finish":
+                result = session.finish_frame()
 
             elif name == "gdb_read_memory":
                 rm_args: ReadMemoryArgs = ReadMemoryArgs(**arguments)
