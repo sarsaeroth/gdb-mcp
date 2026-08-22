@@ -1,7 +1,7 @@
 From f1351d798ff0bb0dfb68417430a5827b7b807381 Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:53:50 -0600
-Subject: [PATCH 3/3] feat: attach to and detach from a running process
+Subject: [PATCH 3/4] feat: attach to and detach from a running process
 
 gdb_start_session can load an executable or a core file, but there was no way
 to reach a process that is already running - a service, something spawned by a

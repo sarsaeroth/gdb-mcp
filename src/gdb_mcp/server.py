@@ -45,13 +45,29 @@ class SessionManager:
 
     Thread-safe session management with simple integer session IDs.
     Sessions are created, retrieved by ID, and explicitly removed.
+
+    Two levels of locking, which are not interchangeable:
+
+    - ``_lock`` guards the registry itself (create / lookup / remove).
+    - ``_session_locks[id]`` guards one session's GDB pipe. A GDBSession is
+      not thread-safe: it writes a command and reads until the prompt, so two
+      commands interleaved on it produce garbled or misattributed output.
+
+    The registry lock existing is easy to mistake for the sessions being
+    protected. It does not protect them.
     """
 
     def __init__(self):
         """Initialize the session manager with empty session storage."""
         self._sessions: dict[int, GDBSession] = {}
+        self._session_locks: dict[int, threading.Lock] = {}
         self._next_session_id: int = 1
         self._lock = threading.Lock()
+
+    def get_lock(self, session_id: int) -> Optional[threading.Lock]:
+        """The lock guarding one session's pipe, or None if unknown."""
+        with self._lock:
+            return self._session_locks.get(session_id)
 
     def create_session(self) -> int:
         """
@@ -64,6 +80,7 @@ class SessionManager:
             session_id = self._next_session_id
             self._next_session_id += 1
             self._sessions[session_id] = GDBSession()
+            self._session_locks[session_id] = threading.Lock()
         return session_id
 
     def get_session(self, session_id: int) -> Optional[GDBSession]:
@@ -92,6 +109,7 @@ class SessionManager:
         with self._lock:
             if session_id in self._sessions:
                 del self._sessions[session_id]
+                self._session_locks.pop(session_id, None)
                 return True
             return False
 
@@ -661,11 +679,44 @@ async def list_tools() -> list[Tool]:
     ]
 
 
+# Tools that must reach a session even while it is busy running something.
+# gdb_interrupt is the reason this set exists: it stops a running program, so
+# waiting for that program's lock would deadlock it against the very thing it
+# is meant to interrupt.
+LOCK_EXEMPT = {"gdb_interrupt", "gdb_stop_session"}
+
+
 # Tool implementations
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
-    """Handle tool calls from the MCP client."""
+    """Dispatch a tool call without blocking the event loop.
 
+    Every GDB operation here is synchronous: pygdbmi writes a command and
+    blocks reading responses until the prompt returns. Run inline in this
+    coroutine that stalls the entire server for the duration - so a continue
+    that has not hit a breakpoint prevents any other request being serviced,
+    including the gdb_interrupt meant to stop it.
+
+    The work runs on a worker thread instead. GDBSession is not thread-safe,
+    so the blocking section holds that session's lock: commands to one session
+    stay serialised, commands to different sessions proceed in parallel.
+    """
+    return await asyncio.to_thread(_dispatch_tool, name, arguments)
+
+
+def _dispatch_tool(name: str, arguments: Any) -> list[TextContent]:
+    """Synchronous tool dispatch. Runs on a worker thread."""
+    session_id = arguments.get("session_id") if isinstance(arguments, dict) else None
+    lock = None
+    if session_id is not None and name not in LOCK_EXEMPT:
+        lock = session_manager.get_lock(session_id)
+    if lock is not None:
+        with lock:
+            return _dispatch_tool_inner(name, arguments)
+    return _dispatch_tool_inner(name, arguments)
+
+
+def _dispatch_tool_inner(name: str, arguments: Any) -> list[TextContent]:
     try:
         if name == "gdb_start_session":
             args = StartSessionArgs(**arguments)
